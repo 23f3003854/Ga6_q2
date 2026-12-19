@@ -1,0 +1,80 @@
+# Extraction Instructions & Script (`q-night-chart-server`)
+
+## How the Interactive Chart Works
+
+1. Open the assessment chart page in Playwright/Chromium (supplied at runtime via the `QUESTION_DATA_URL` environment variable; never commit signed links or emails).
+2. Read the Assignment ID from the `<p>` element containing `Assignment ID: <code>...</code>`.
+3. Note that the chart canvas only plots dots against `0k`–`100k` gridlines, and `#tooltip img` renders each selected day's exact whole-dollar figure as a rasterized 7-segment `data:image/png;base64,...` image (`alt="Exact revenue shown in digits"`).
+4. Select each `<option>` in `<select id="range">` (`"0"` for `D01-D04`, `"1"` for `D05-D08`, `"2"` for `D09-D12`).
+5. Under each range, click every button in `#dates button`, verify `#tooltip` starts with `<Dxx> · USD`, save the `#tooltip` / page screenshot (or decode the base64 PNG from `#tooltip img`), and read the integer value cleanly (e.g., via visual verification or segment-mask template matching).
+
+## Reproducible Playwright Capture Script
+
+```python
+import base64
+import json
+import os
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+
+def capture_chart(url: str, out_dir: Path) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    captured = {"assignment": "", "dates": {}}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(url, wait_until="networkidle", timeout=30000)
+
+        assignment_code = page.locator("p:has-text('Assignment ID:') code").inner_text().strip()
+        captured["assignment"] = assignment_code
+
+        options = page.locator("#range option")
+        for opt_idx in range(options.count()):
+            opt_val = options.nth(opt_idx).get_attribute("value")
+            page.select_option("#range", opt_val)
+            page.wait_for_timeout(150)
+
+            buttons = page.locator("#dates button")
+            for btn_idx in range(buttons.count()):
+                btn = buttons.nth(btn_idx)
+                date_label = btn.inner_text().strip()
+                btn.click()
+                page.wait_for_timeout(150)
+
+                tooltip = page.locator("#tooltip")
+                tooltip_text = tooltip.inner_text().strip()
+                img_src = tooltip.locator("img").get_attribute("src") or ""
+                if img_src.startswith("data:image/png;base64,"):
+                    png_bytes = base64.b64decode(img_src.split(",", 1)[1])
+                    (out_dir / f"{date_label}.png").write_bytes(png_bytes)
+
+                tooltip.screenshot(path=str(out_dir / f"{date_label}_tooltip.png"))
+                captured["dates"][date_label] = {
+                    "tooltip_text": tooltip_text,
+                    "digit_png": f"{date_label}.png",
+                }
+
+        browser.close()
+    return captured
+
+
+if __name__ == "__main__":
+    chart_url = os.environ["QUESTION_DATA_URL"]
+    summary = capture_chart(chart_url, Path("captured_digits"))
+    Path("captured_manifest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+```
+
+After running `capture_chart`, decode each `captured_digits/Dxx.png` (for example via 7-segment pixel sampling or visual inspection of `Dxx_tooltip.png`) and write the resulting integers into `report.json`:
+
+```json
+{
+  "assignment": "<ASSIGNMENT_ID>",
+  "values": {
+    "D01": 0,
+    "...": 0,
+    "D12": 0
+  }
+}
+```
